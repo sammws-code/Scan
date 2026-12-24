@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>مسح البطاقات</title>
+<style>
+body{margin:0;font-family:sans-serif;background:#111;color:#fff;text-align:center}
+video{width:100%;max-height:60vh;object-fit:cover}
+#msg{margin:12px;padding:16px;border-radius:12px;font-size:20px;background:#333}
+.ok{background:#177a3c!important}.dup{background:#8a6d00!important}.bad{background:#b3261e!important}
+button{font-size:18px;padding:12px 24px}
+</style>
+</head>
+<body>
+<h3 id="title"></h3>
+<video id="video" playsinline muted autoplay></video>
+<div id="msg">وجّه الكاميرا نحو باركود البطاقة</div>
+<button id="retry" hidden onclick="location.reload()">إعادة المحاولة</button>
+<script src="config.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@zxing/library@0.21.3/umd/index.min.js"></script>
+<script>
+(function () {
+  var p = new URLSearchParams(location.hash.slice(1)), key = p.get('k');
+  var video = document.getElementById('video'), msg = document.getElementById('msg');
+  var seen = {};
+  document.getElementById('title').textContent = p.get('n') || '';
+
+  function show(text, cls) { msg.textContent = text; msg.className = cls || ''; }
+
+  function handle(text) {
+    var m = String(text).match(/\d{6,12}/);
+    if (!m || seen[m[0]]) return;
+    var id = m[0];
+    seen[id] = true;
+    if (navigator.vibrate) navigator.vibrate(100);
+    show('جارٍ التحقق من ' + id + '…');
+    fetch(window.ATK_API_URL, { method: 'POST', body: JSON.stringify({ action: 'evScan', key: key, code: id }) })
+      .then(function (r) { return r.json(); })
+      .then(function (r) {
+        if (!r.success) { delete seen[id]; show(r.message || 'تعذّر التنفيذ، أعد المسح', 'bad'); return; }
+        show(r.message, r.status === 'ok' ? 'ok' : r.status === 'dup' ? 'dup' : 'bad');
+      })
+      .catch(function () { delete seen[id]; show('تعذّر الاتصال، أعد مسح البطاقة', 'bad'); });
+  }
+
+  function fail() {
+    show('تعذّر تشغيل الكاميرا. اسمح للموقع باستخدامها من إعدادات المتصفح ثم أعد المحاولة', 'bad');
+    document.getElementById('retry').hidden = false;
+  }
+
+  if (!key) { show('افتح هذه الصفحة من زر «مسح بطاقة» في الموقع', 'bad'); return; }
+  var constraints = { video: { facingMode: 'environment', width: { ideal: 1920 }, height: { ideal: 1080 } } };
+
+  if (window.BarcodeDetector) {
+    var detector = new BarcodeDetector();
+    navigator.mediaDevices.getUserMedia(constraints).then(function (stream) {
+      video.srcObject = stream;
+      (function loop() {
+        detector.detect(video)
+          .then(function (r) { if (r.length) handle(r[0].rawValue); })
+          .catch(function () {})
+          .then(function () { setTimeout(loop, 150); });
+      })();
+    }).catch(fail);
+  } else {
+    new ZXing.BrowserMultiFormatReader(null, 150)
+      .decodeFromConstraints(constraints, video, function (r) { if (r) handle(r.getText()); })
+      .catch(fail);
+  }
+})();
+</script>
+</body>
+</html>
