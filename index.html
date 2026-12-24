@@ -1,0 +1,157 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>مسح البطاقات</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;font-family:-apple-system,system-ui,sans-serif;background:#111;color:#fff;text-align:center}
+h3{margin:10px}
+#cam{position:relative;height:52vh;background:#000;border:6px solid transparent}
+#cam.hit{border-color:#2ecc71}
+video{width:100%;height:100%;object-fit:cover}
+#line{position:absolute;left:8%;right:8%;top:50%;height:2px;background:#e74c3c}
+#msg{margin:10px;padding:14px;border-radius:12px;font-size:19px;background:#333}
+#log{margin:0 10px 20px;padding:0;list-style:none}
+#log li{margin-bottom:6px;padding:10px;border-radius:8px;background:#333}
+.ok{background:#177a3c!important}.dup{background:#8a6d00!important}.bad{background:#b3261e!important}
+button{font-size:18px;padding:12px 24px;margin-bottom:12px}
+</style>
+</head>
+<body>
+<h3 id="title"></h3>
+<div id="cam"><video id="video" playsinline muted autoplay></video><div id="line"></div></div>
+<div id="msg">جارٍ تشغيل الكاميرا…</div>
+<button id="retry" hidden onclick="location.reload()">إعادة المحاولة</button>
+<ul id="log"></ul>
+
+<script>
+// الصق هنا رابط الـWeb App (ينتهي بـ /exec)
+var API_URL = 'https://script.google.com/macros/s/AKfycbzKU5V6DKh28M6meLq3xQkDx9HqUQP8VkE1RgIzd1IQ1-_xkmfQ2J4uN0Ouvjw0CVf-6w/exec';
+</script>
+<script src="https://cdn.jsdelivr.net/npm/barcode-detector@3/dist/iife/ponyfill.min.js"></script>
+<script>
+(function () {
+  var params = new URLSearchParams(location.hash.slice(1)), key = params.get('k');
+  var $ = function (id) { return document.getElementById(id); };
+  var video = $('video'), msg = $('msg'), cam = $('cam'), log = $('log');
+  var FORMATS = ['code_128', 'code_39', 'code_93', 'codabar', 'itf', 'ean_13', 'ean_8', 'upc_a', 'qr_code', 'data_matrix', 'pdf417'];
+  var done = {}, queue = [], sending = false, count = 0, last = { id: '', at: 0 }, audio = null;
+  $('title').textContent = params.get('n') || 'مسح البطاقات';
+
+  function show(text, cls) { msg.textContent = text; msg.className = cls || ''; }
+  function ready() { show('وجّه الكاميرا نحو باركود البطاقة (المس الشاشة مرة لتفعيل الصوت)'); }
+
+  // آيفون لا يسمح بالصوت قبل لمسة من المستخدم
+  document.addEventListener('click', function () {
+    var A = window.AudioContext || window.webkitAudioContext;
+    if (!A) return;
+    audio = audio || new A();
+    audio.resume();
+  });
+  function beep() {
+    if (navigator.vibrate) navigator.vibrate(80);
+    cam.className = 'hit';
+    setTimeout(function () { cam.className = ''; }, 250);
+    if (!audio) return;
+    var o = audio.createOscillator();
+    o.frequency.value = 1000;
+    o.connect(audio.destination);
+    o.start();
+    o.stop(audio.currentTime + 0.09);
+  }
+
+  // الإرسال بالدور، والكاميرا تكمل المسح دون انتظار السيرفر
+  function pump() {
+    if (sending || !queue.length) return;
+    sending = true;
+    var job = queue.shift();
+    var ctl = window.AbortController ? new AbortController() : null;
+    var timer = setTimeout(function () { if (ctl) ctl.abort(); }, 30000);
+    fetch(API_URL, { method: 'POST', signal: ctl ? ctl.signal : undefined, body: JSON.stringify({ action: 'evScan', key: key, code: job.id }) })
+      .then(function (r) { return r.json(); })
+      .then(function (r) {
+        if (!r.success) return failed(job, r.message || 'تعذّر التنفيذ');
+        var cls = r.status === 'ok' ? 'ok' : r.status === 'dup' ? 'dup' : 'bad';
+        job.row.textContent = r.message;
+        job.row.className = cls;
+        show(r.message, cls);
+        if (r.status === 'ok') count++;
+        $('title').textContent = (params.get('n') || 'مسح البطاقات') + ' — ' + count;
+      })
+      .catch(function () { failed(job, 'تعذّر الاتصال'); })
+      .then(function () { clearTimeout(timer); sending = false; pump(); });
+  }
+  function failed(job, text) {
+    done[job.id] = Date.now() + 3000; // يمكن إعادة مسح البطاقة بعد 3 ثوانٍ
+    job.row.textContent = job.id + ': ' + text + ' — أعد مسح البطاقة';
+    job.row.className = 'bad';
+    show(job.row.textContent, 'bad');
+  }
+
+  function handle(text) {
+    var m = String(text).match(/\d{6,12}/);
+    if (!m) return;
+    var id = m[0], now = Date.now();
+    // قراءتان متطابقتان متتاليتان لمنع قراءة رقم ناقص أو خاطئ
+    var confirmed = last.id === id && now - last.at < 800;
+    last = { id: id, at: now };
+    if (!confirmed || (done[id] && now < done[id])) return;
+    done[id] = Infinity;
+    beep();
+    var row = document.createElement('li');
+    row.textContent = id + ': جارٍ التسجيل…';
+    log.insertBefore(row, log.firstChild);
+    show('تمت قراءة ' + id + '، امسح التالي');
+    queue.push({ id: id, row: row });
+    pump();
+  }
+
+  // أندرويد: القارئ المدمج. آيفون: قارئ WebAssembly السريع
+  function makeDetector() {
+    var Native = window.BarcodeDetector;
+    var Fallback = function () { return new BarcodeDetectionAPI.BarcodeDetector({ formats: FORMATS }); };
+    if (!Native || !Native.getSupportedFormats) return Promise.resolve(Fallback());
+    return Native.getSupportedFormats().then(function (list) {
+      var usable = FORMATS.filter(function (f) { return list.indexOf(f) > -1; });
+      return usable.indexOf('code_128') > -1 ? new Native({ formats: usable }) : Fallback();
+    }).catch(Fallback);
+  }
+
+  function start() {
+    navigator.mediaDevices.getUserMedia({ audio: false, video: { facingMode: 'environment', width: { ideal: 1280 }, height: { ideal: 720 } } })
+      .then(function (stream) {
+        video.srcObject = stream;
+        video.play().catch(function () {});
+        return makeDetector().then(function (detector) {
+          ready();
+          (function loop() {
+            var again = function () { setTimeout(loop, 40); };
+            if (video.readyState < 2) return again();
+            detector.detect(video)
+              .then(function (r) { if (r.length) handle(r[0].rawValue); })
+              .catch(function () {})
+              .then(again);
+          })();
+        });
+      })
+      .catch(function (err) {
+        show('تعذّر تشغيل الكاميرا. اسمح للموقع باستخدامها ثم أعد المحاولة (' + ((err && err.name) || err) + ')', 'bad');
+        $('retry').hidden = false;
+      });
+  }
+
+  // عند العودة للصفحة قد يوقف آيفون الكاميرا
+  document.addEventListener('visibilitychange', function () {
+    if (!document.hidden && video.srcObject && video.srcObject.getVideoTracks()[0].readyState === 'ended') location.reload();
+    else if (!document.hidden && video.srcObject) video.play().catch(function () {});
+  });
+
+  if (!key) return show('افتح هذه الصفحة من زر «مسح بطاقة» في الموقع', 'bad');
+  if (API_URL.indexOf('https://') !== 0) return show('لم يُلصق رابط الـWeb App في أعلى index.html', 'bad');
+  start();
+})();
+</script>
+</body>
+</html>
