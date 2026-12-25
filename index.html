@@ -13,6 +13,7 @@ h3{margin:10px}
 video{width:100%;height:100%;object-fit:cover}
 #line{position:absolute;left:8%;right:8%;top:50%;height:2px;background:#e74c3c}
 #msg{margin:10px;padding:14px;border-radius:12px;font-size:19px;background:#333}
+#wait{margin:0 10px 10px;padding:10px;border-radius:8px;background:#8a3b00}
 #log{margin:0 10px 20px;padding:0;list-style:none}
 #log li{margin-bottom:6px;padding:10px;border-radius:8px;background:#333}
 .ok{background:#177a3c!important}.dup{background:#8a6d00!important}.bad{background:#b3261e!important}
@@ -23,6 +24,7 @@ button{font-size:18px;padding:12px 24px;margin-bottom:12px}
 <h3 id="title"></h3>
 <div id="cam"><video id="video" playsinline muted autoplay></video><div id="line"></div></div>
 <div id="msg">جارٍ تشغيل الكاميرا…</div>
+<div id="wait" hidden></div>
 <button id="retry" hidden onclick="location.reload()">إعادة المحاولة</button>
 <ul id="log"></ul>
 
@@ -37,11 +39,13 @@ var API_URL = 'https://script.google.com/macros/s/AKfycbzKU5V6DKh28M6meLq3xQkDx9
   var $ = function (id) { return document.getElementById(id); };
   var video = $('video'), msg = $('msg'), cam = $('cam'), log = $('log');
   var FORMATS = ['code_128', 'code_39', 'code_93', 'codabar', 'itf', 'ean_13', 'ean_8', 'upc_a', 'qr_code', 'data_matrix', 'pdf417'];
-  var done = {}, queue = [], sending = false, count = 0, last = { id: '', at: 0 }, audio = null;
+  var done = {}, rows = {}, sending = false, paused = false, retryTimer = null, delay = 3000, count = 0, last = { id: '', at: 0 }, audio = null;
+  // الأرقام التي لم تُرسل بعد، محفوظة على الموبايل لكل فعالية باسمها
+  var STORE = 'evscan_pending_' + (params.get('n') || ''), memory = [], canStore = true;
   $('title').textContent = params.get('n') || 'مسح البطاقات';
 
   function show(text, cls) { msg.textContent = text; msg.className = cls || ''; }
-  function ready() { show('وجّه الكاميرا نحو باركود البطاقة (المس الشاشة مرة لتفعيل الصوت)'); }
+  function ready() { if (paused) return show('الأرقام محفوظة. ارجع للموقع واضغط «مسح بطاقة» من جديد لإرسالها', 'bad'); show(canStore ? 'وجّه الكاميرا نحو باركود البطاقة (المس الشاشة مرة لتفعيل الصوت)' : 'تنبيه: المتصفح لا يسمح بالحفظ، لا تغلق الصفحة قبل اكتمال الإرسال', canStore ? '' : 'dup'); }
 
   // آيفون لا يسمح بالصوت قبل لمسة من المستخدم
   document.addEventListener('click', function () {
@@ -62,33 +66,78 @@ var API_URL = 'https://script.google.com/macros/s/AKfycbzKU5V6DKh28M6meLq3xQkDx9
     o.stop(audio.currentTime + 0.09);
   }
 
-  // الإرسال بالدور، والكاميرا تكمل المسح دون انتظار السيرفر
+  function pending() {
+    if (!canStore) return memory;
+    try { return JSON.parse(localStorage.getItem(STORE) || '[]'); }
+    catch (e) { canStore = false; return memory; }
+  }
+  function save(list) {
+    memory = list;
+    try { localStorage.setItem(STORE, JSON.stringify(list)); } catch (e) { canStore = false; }
+    $('wait').hidden = !list.length;
+    $('wait').textContent = 'محفوظ على الموبايل وبانتظار الإرسال: ' + list.length;
+  }
+  function row(id, text, cls) {
+    if (!rows[id]) {
+      rows[id] = document.createElement('li');
+      log.insertBefore(rows[id], log.firstChild);
+    }
+    rows[id].textContent = text;
+    rows[id].className = cls || '';
+  }
+
+  // الإرسال بالدور، والكاميرا تكمل المسح دون انتظار السيرفر.
+  // لا يُحذف الرقم من الموبايل إلا بعد رد السيرفر عليه
   function pump() {
-    if (sending || !queue.length) return;
+    var list = pending();
+    if (sending || paused || !list.length) return;
+    clearTimeout(retryTimer);
     sending = true;
-    var job = queue.shift();
+    var id = list[0];
+    row(id, id + ': جارٍ التسجيل…');
     var ctl = window.AbortController ? new AbortController() : null;
     var timer = setTimeout(function () { if (ctl) ctl.abort(); }, 30000);
-    fetch(API_URL, { method: 'POST', signal: ctl ? ctl.signal : undefined, body: JSON.stringify({ action: 'evScan', key: key, code: job.id }) })
+    fetch(API_URL, { method: 'POST', signal: ctl ? ctl.signal : undefined, body: JSON.stringify({ action: 'evScan', key: key, code: id }) })
       .then(function (r) { return r.json(); })
       .then(function (r) {
-        if (!r.success) return failed(job, r.message || 'تعذّر التنفيذ');
+        if (!r.success) return failed(id, r.message || 'تعذّر التنفيذ');
         var cls = r.status === 'ok' ? 'ok' : r.status === 'dup' ? 'dup' : 'bad';
-        job.row.textContent = r.message;
-        job.row.className = cls;
+        save(pending().filter(function (x) { return x !== id; }));
+        row(id, r.message, cls);
         show(r.message, cls);
+        delay = 3000;
         if (r.status === 'ok') count++;
         $('title').textContent = (params.get('n') || 'مسح البطاقات') + ' — ' + count;
       })
-      .catch(function () { failed(job, 'تعذّر الاتصال'); })
-      .then(function () { clearTimeout(timer); sending = false; pump(); });
+      .catch(function () { failed(id, 'لا يوجد اتصال'); })
+      .then(function () {
+        clearTimeout(timer);
+        sending = false;
+        if (!retryTimer) pump();
+      });
+    retryTimer = null;
   }
-  function failed(job, text) {
-    done[job.id] = Date.now() + 3000; // يمكن إعادة مسح البطاقة بعد 3 ثوانٍ
-    job.row.textContent = job.id + ': ' + text + ' — أعد مسح البطاقة';
-    job.row.className = 'bad';
-    show(job.row.textContent, 'bad');
+  function failed(id, text) {
+    row(id, id + ': محفوظ، لم يُرسل بعد (' + text + ')', 'dup');
+    // انتهاء صلاحية الرابط أو الجلسة: لا فائدة من إعادة المحاولة بنفس الرابط
+    if (/انتهت صلاحية|غير مصرح/.test(text)) {
+      paused = true;
+      show('الأرقام محفوظة. ارجع للموقع واضغط «مسح بطاقة» من جديد لإرسالها', 'bad');
+      return;
+    }
+    // ننقله لآخر الدور ونعيد المحاولة بعد قليل
+    var list = pending().filter(function (x) { return x !== id; });
+    save(list.concat(id));
+    retryTimer = setTimeout(function () { retryTimer = null; pump(); }, delay);
+    delay = Math.min(delay * 2, 20000);
   }
+  function retryNow() {
+    clearTimeout(retryTimer);
+    retryTimer = null;
+    delay = 3000;
+    pump();
+  }
+  window.addEventListener('online', retryNow);
 
   function handle(text) {
     var m = String(text).match(/\d{6,12}/);
@@ -97,15 +146,14 @@ var API_URL = 'https://script.google.com/macros/s/AKfycbzKU5V6DKh28M6meLq3xQkDx9
     // قراءتان متطابقتان متتاليتان لمنع قراءة رقم ناقص أو خاطئ
     var confirmed = last.id === id && now - last.at < 800;
     last = { id: id, at: now };
-    if (!confirmed || (done[id] && now < done[id])) return;
-    done[id] = Infinity;
+    if (!confirmed || done[id]) return;
+    done[id] = true;
     beep();
-    var row = document.createElement('li');
-    row.textContent = id + ': جارٍ التسجيل…';
-    log.insertBefore(row, log.firstChild);
+    var list = pending();
+    if (list.indexOf(id) < 0) save(list.concat(id));
+    row(id, id + ': محفوظ، بانتظار الإرسال');
     show('تمت قراءة ' + id + '، امسح التالي');
-    queue.push({ id: id, row: row });
-    pump();
+    if (!retryTimer) pump();
   }
 
   // أندرويد: القارئ المدمج. آيفون: قارئ WebAssembly السريع
@@ -125,12 +173,22 @@ var API_URL = 'https://script.google.com/macros/s/AKfycbzKU5V6DKh28M6meLq3xQkDx9
         video.srcObject = stream;
         video.play().catch(function () {});
         return makeDetector().then(function (detector) {
-          ready();
+          // القارئ يُحمَّل من النت أول مرة، فلا نعلن الجاهزية قبل أن يعمل
+          var loaded = false;
+          show('جارٍ تحميل قارئ الباركود…');
+          setTimeout(function () {
+            if (loaded) return;
+            show('تأخر تحميل القارئ، تأكد من النت وأعد المحاولة', 'bad');
+            $('retry').hidden = false;
+          }, 20000);
           (function loop() {
             var again = function () { setTimeout(loop, 40); };
             if (video.readyState < 2) return again();
             detector.detect(video)
-              .then(function (r) { if (r.length) handle(r[0].rawValue); })
+              .then(function (r) {
+                if (!loaded) { loaded = true; $('retry').hidden = true; ready(); }
+                if (r.length) handle(r[0].rawValue);
+              })
               .catch(function () {})
               .then(again);
           })();
@@ -150,6 +208,11 @@ var API_URL = 'https://script.google.com/macros/s/AKfycbzKU5V6DKh28M6meLq3xQkDx9
 
   if (!key) return show('افتح هذه الصفحة من زر «مسح بطاقة» في الموقع', 'bad');
   if (API_URL.indexOf('https://') !== 0) return show('لم يُلصق رابط الـWeb App في أعلى index.html', 'bad');
+  // أرقام بقيت من مرة سابقة
+  var left = pending();
+  left.forEach(function (id) { done[id] = true; row(id, id + ': محفوظ، بانتظار الإرسال'); });
+  save(left);
+  pump();
   start();
 })();
 </script>
