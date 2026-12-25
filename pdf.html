@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>عرض الملف</title>
+<style>
+body{margin:0;font-family:-apple-system,system-ui,sans-serif;background:#eef0f4;color:#16213e;text-align:center}
+h3{margin:12px}
+#msg{margin:12px}
+#pages canvas{display:block;width:100%;max-width:900px;margin:0 auto 8px;background:#fff;box-shadow:0 1px 6px rgba(0,0,0,.2)}
+a.btn{display:inline-block;margin:0 0 12px;padding:10px 24px;border-radius:999px;background:#1e3a8a;color:#fff;text-decoration:none}
+</style>
+</head>
+<body>
+<h3 id="title"></h3>
+<div id="msg">جارٍ تحميل الملف…</div>
+<a id="save" class="btn" hidden>تنزيل الملف</a>
+<div id="pages"></div>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+<script>
+(function () {
+  var API_URL = 'https://script.google.com/macros/s/AKfycbzKU5V6DKh28M6meLq3xQkDx9HqUQP8VkE1RgIzd1IQ1-_xkmfQ2J4uN0Ouvjw0CVf-6w/exec';
+  var id = new URLSearchParams(location.search).get('id');
+  var $ = function (x) { return document.getElementById(x); };
+  function fail(text) { $('msg').textContent = text; }
+  if (!id) return fail('الرابط غير صحيح');
+
+  fetch(API_URL, { method: 'POST', body: JSON.stringify({ action: 'pdfGet', id: id }) })
+    .then(function (r) { return r.json(); })
+    .then(function (r) {
+      if (!r.success) return fail(r.message || 'تعذّر فتح الملف');
+      var raw = atob(r.data), bytes = new Uint8Array(raw.length);
+      for (var i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+      document.title = r.title;
+      $('title').textContent = r.title;
+      var save = $('save');
+      save.href = URL.createObjectURL(new Blob([bytes], { type: 'application/pdf' }));
+      save.download = r.title + '.pdf';
+      save.hidden = false;
+      return show(bytes).catch(function () { fail('تعذّر عرض الملف، استعمل زر التنزيل'); });
+    })
+    .catch(function () { fail('تعذّر الاتصال، أعد تحميل الصفحة'); });
+
+  function show(bytes) {
+    pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+    return pdfjsLib.getDocument({ data: bytes, isEvalSupported: false }).promise.then(function (doc) {
+      var chain = Promise.resolve();
+      for (var n = 1; n <= doc.numPages; n++) (function (num) {
+        chain = chain.then(function () { return doc.getPage(num); }).then(function (page) {
+          var width = Math.min(document.body.clientWidth, 900) * Math.min(window.devicePixelRatio || 1, 1.6);
+          var view = page.getViewport({ scale: width / page.getViewport({ scale: 1 }).width });
+          var canvas = document.createElement('canvas');
+          canvas.width = view.width;
+          canvas.height = view.height;
+          $('pages').appendChild(canvas);
+          $('msg').textContent = '';
+          return page.render({ canvasContext: canvas.getContext('2d'), viewport: view }).promise;
+        });
+      })(n);
+      return chain;
+    });
+  }
+})();
+</script>
+</body>
+</html>
